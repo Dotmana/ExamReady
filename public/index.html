@@ -3494,6 +3494,15 @@ function nextPaper(ex){
   const up = ex.subs().map(s=>({s, d:paperDate(ex.k,s)})).filter(x=>x.d).map(x=>({...x, days:paperDays(x.d)})).filter(x=>x.days>=0).sort((a,b)=>a.days-b.days);
   return up[0] || null;
 }
+// Results of finished exams: S.results[exam][subject] = grade ("A1".."F9" or "Pending"); S.done[exam] = date marked finished.
+const RESULT_GRADES = ["A1","B2","B3","C4","C5","C6","D7","E8","F9","Pending"];
+const isDone = k => !!((S.done||{})[k]);
+const isCredit = g => ["A1","B2","B3","C4","C5","C6"].includes(g);
+// Best grade already earned in a subject in another finished exam (e.g. GCE result counts towards WASSCE planning).
+function priorGrade(s, exceptK){
+  let best=null; Object.entries(S.results||{}).forEach(([k,res])=>{ if(k===exceptK) return; const g=(res||{})[s]; if(g && g!=="Pending" && (!best || gradeMin(g)>gradeMin(best))) best=g; });
+  return best;
+}
 const GOAL_EXAMS = [
   {k:"GCE", name:"WAEC GCE", kind:"grade", date:()=>nextPaper(GOAL_EXAMS[0])?.d || "", subs:()=>S.subjects},
   {k:"JAMB", name:"JAMB UTME", kind:"score", date:()=>S.dates.JAMB, subs:()=>UTME_ORDER.filter(s=>S.subjects.includes(s)).slice(0,4)},
@@ -3517,12 +3526,13 @@ function examReadiness(ex){
   const rows = ex.subs().map(s=>{ const r=subjectReadiness(s), tp=targetPct(ex,s); const gap = r.enough ? tp-r.proj : null;
     const pd = ex.kind==="grade" ? (paperDate(ex.k,s) || (ex.k==="WAEC"?S.dates.WAEC:"")) : ex.date();
     const days = paperDays(pd), sat = days!==null && days<0;
-    return {...r, tp, gap, pd, days, sat, status: sat?{cls:"none",txt:"Sat"}: !r.enough?{cls:"none",txt:"Need data"}: gap<=0?{cls:"ok",txt:"On track"}: gap<=10?{cls:"warn",txt:"Close"}:{cls:"bad",txt:"Behind"}}; });
+    const pg = ex.kind==="grade" ? priorGrade(s, ex.k) : null, secured = !!pg && gradeMin(pg)>=tp;
+    return {...r, tp, gap, pd, days, sat, secured, status: sat?{cls:"none",txt:"Sat"}: secured&&(!r.enough||gap<=0)?{cls:"ok",txt:`Secured (${pg})`}: !r.enough?{cls:"none",txt:"Need data"}: gap<=0?{cls:"ok",txt:"On track"}: gap<=10?{cls:"warn",txt:"Close"}:{cls:"bad",txt:"Behind"}}; });
   const live = rows.filter(r=>!r.sat), known = live.filter(r=>r.enough);
   const prep = known.length ? Math.round(known.reduce((a,r)=>a+Math.min(100, r.proj/r.tp*100),0)/known.length) : null;
   const np = nextPaper(ex), days = np ? np.days : (ex.date()? paperDays(ex.date()) : null);
   const projScore = ex.kind==="score" && known.length ? Math.round(known.reduce((a,r)=>a+r.proj,0)*4/known.length) : null;
-  rows.forEach(r=>{ const g=Math.max(r.gap??15,0); let h=Math.min(8, 2+g/5); if(r.days!==null && r.days<45) h*=1.5; r.hours = r.sat?0:Math.round(Math.min(10,h)*2)/2; });
+  rows.forEach(r=>{ const g=Math.max(r.gap??15,0); let h=Math.min(8, 2+g/5); if(r.days!==null && r.days<45) h*=1.5; r.hours = r.sat?0: r.secured?1: Math.round(Math.min(10,h)*2)/2; });
   return {ex, rows, live, known:known.length, prep, days, np, projScore, allSat: rows.length>0 && live.length===0};
 }
 function verdict(R){
@@ -3535,9 +3545,11 @@ function verdict(R){
 // Pick the most urgent exam/subject and build today's task list.
 function todayPlan(){
   let best=null;
-  GOAL_EXAMS.forEach(ex=>{ const R=examReadiness(ex);
+  GOAL_EXAMS.forEach(ex=>{ if(isDone(ex.k)) return; const R=examReadiness(ex);
     R.live.forEach(r=>{ const d = r.days ?? (ex.kind==="score" ? R.days : null) ?? 150; const urg = 1 + 60/Math.max(d, 1);
-      const need = (r.enough ? Math.max(r.gap,0)+(r.slow?5:0) : 25) + (d<=7?20:0);
+      let need = (r.enough ? Math.max(r.gap,0)+(r.slow?5:0) : 25) + (d<=7?20:0);
+      const pg = ex.kind==="grade" ? priorGrade(r.s, ex.k) : null;
+      if(pg) need = gradeMin(pg)>=r.tp ? need*0.3 : need+10;   // already secured → low priority; below target → resit focus
       const p=need*urg; if(!best||p>best.p) best={p,ex,r,R,d}; }); });
   const tasks=[];
   if(!best) return {tasks, best};
@@ -3575,6 +3587,7 @@ function renderPlanCard(){
 function renderPlan(){
   const fmtD = d => new Date(d+"T09:00:00").toLocaleDateString("en-GB",{weekday:"short",day:"numeric",month:"short"});
   const html = GOAL_EXAMS.map(ex=>{
+    if(isDone(ex.k) || planEdit===ex.k) return resultsCard(ex);
     const R=examReadiness(ex), grade=ex.kind==="grade";
     const nxt = R.np ? (R.np.s ? `Next paper: <b>${esc(R.np.s)}</b>, ${fmtD(R.np.d)}` : fmtD(R.np.d)) : "";
     const pill = R.allSat ? `<span class="pill ok">All papers sat</span>` : R.days!==null ? `<span class="pill ${R.days<=7?"bad":R.days<90?"warn":"none"} num">${R.days<=0?"Today":R.days===1?"Tomorrow":R.days+" days"}</span>` : `<span class="pill warn">Set ${grade?"paper dates":"the date"}</span>`;
@@ -3584,15 +3597,47 @@ function renderPlan(){
     const tgt = ex.kind==="score" ? `<div class="row"><label class="label" for="pt-JAMB">Target UTME score (out of 400)</label><input type="number" id="pt-JAMB" class="num" min="100" max="400" step="5" value="${S.targets.JAMB||250}" style="width:6.5em"><span class="note">${R.projScore!==null?`Projected now: <b class="num">${R.projScore}</b>/400${R.known<R.rows.length?` (from ${R.known} of ${R.rows.length} subjects)`:""}`:"Projected score appears after 8 answers per subject."}</span></div>` : `<p class="note">Each subject is a separate paper. Enter the date for each one from the timetable; papers already sat drop out of the readiness score.</p>`;
     const rows = R.rows.map(r=>`<tr class="${r.sat?"sat":""}"><td><b>${esc(r.s)}</b>${r.early&&!r.sat?`<br><span class="note">early estimate</span>`:""}</td>
       ${grade?`<td><input type="date" class="pdate" data-pd="${ex.k}|${esc(r.s)}" value="${esc(paperDate(ex.k,r.s))}" aria-label="${esc(r.s)} paper date">${r.days!==null&&!r.sat?`<br><span class="note num">${r.days<=0?"today":r.days===1?"tomorrow":r.days+" days"}</span>`:""}</td>`:""}
-      <td class="num">${r.enough?`${r.proj}%${grade?` · ${gradeOf(r.proj)}`:` · ${r.proj}/100`}`:"—"}</td>
+      <td class="num">${r.enough?`${r.proj}%${grade?` · ${gradeOf(r.proj)}`:` · ${r.proj}/100`}`:"—"}${grade&&priorGrade(r.s,ex.k)?`<br><span class="note">Already has ${priorGrade(r.s,ex.k)}</span>`:""}</td>
       <td>${grade?`<select data-tg="${ex.k}|${esc(r.s)}" aria-label="Target grade for ${esc(r.s)}">${GRADES.slice(0,8).map(([g])=>`<option ${((S.targets[ex.k]||{})[r.s]||"B3")===g?"selected":""}>${g}</option>`).join("")}</select>`:`<span class="num">${r.tp}/100</span>`}</td>
       <td><span class="pill ${r.status.cls}">${r.status.txt}</span></td><td class="num">${r.sat?"—":r.hours+" h/wk"}</td></tr>`).join("");
     return `<div class="card stack">${head}${bar}<p class="muted">${esc(R.allSat?"Every paper in this exam has been sat. Well done.":verdict(R))}</p>${tgt}
-      <div class="tbl"><table><thead><tr><th class="label">Subject</th>${grade?`<th class="label">Paper date</th>`:""}<th class="label">Projected</th><th class="label">Target</th><th class="label">Status</th><th class="label">Study</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
+      <div class="tbl"><table><thead><tr><th class="label">Subject</th>${grade?`<th class="label">Paper date</th>`:""}<th class="label">Projected</th><th class="label">Target</th><th class="label">Status</th><th class="label">Study</th></tr></thead><tbody>${rows}</tbody></table></div>
+      ${grade?`<div class="row"><button class="btn ghost sm" data-res-edit="${ex.k}">Exam finished? Record your results</button></div>`:""}</div>`;
   }).join("");
   $("planCards").innerHTML = html;
   $("planAsk").hidden = !aiReady();
 }
+let planEdit = null;
+function resultsCard(ex){
+  const res = (S.results||{})[ex.k]||{}, editing = planEdit===ex.k;
+  const subs = [...new Set([...Object.keys(res), ...(editing?ex.subs():[])])];
+  if(editing){
+    const row = (s,g,i) => `<tr><td><input data-rs-name="${i}" value="${esc(s)}" placeholder="Subject" style="width:100%"></td><td><select data-rs-grade="${i}">${["", ...RESULT_GRADES].map(x=>`<option value="${x}" ${x===g?"selected":""}>${x||"—"}</option>`).join("")}</select></td></tr>`;
+    const rows = subs.map((s,i)=>row(s,res[s]||"",i)).join("") + [0,1,2].map(j=>row("","",subs.length+j)).join("");
+    return `<div class="card stack"><span class="label">${esc(ex.name)}</span><h2>Record your results</h2>
+      <p class="note">Enter the grade for each subject as it appears on the result checker. Use "Pending" for a subject shown as outstanding. Add any extra subjects in the empty rows.</p>
+      <div class="tbl"><table><thead><tr><th class="label">Subject</th><th class="label">Grade</th></tr></thead><tbody>${rows}</tbody></table></div>
+      <div class="row"><button class="btn accent" data-res-save="${ex.k}">Save results and mark ${esc(ex.name)} finished</button><button class="btn ghost" data-res-cancel="1">Cancel</button></div></div>`;
+  }
+  const list = Object.entries(res), credits = list.filter(([,g])=>isCredit(g)).length, pend = list.filter(([,g])=>g==="Pending").map(([s])=>s);
+  const cls = g => g==="Pending"?"warn": isCredit(g)?(gradeMin(g)>=65?"ok":"none"):"bad";
+  return `<div class="card stack"><div class="spread"><div class="stack" style="gap:2px"><span class="label">${esc(ex.name)}</span><h2>Results</h2><span class="note">${credits} credit${credits===1?"":"s"} (A1–C6)${pend.length?` · waiting for ${esc(pend.join(", "))}`:""}</span></div><span class="pill ok">Finished</span></div>
+    <div class="tbl"><table><tbody>${list.map(([s,g])=>`<tr><td><b>${esc(s)}</b></td><td><span class="pill ${cls(g)} num">${esc(g==="Pending"?"Outstanding":g)}</span></td></tr>`).join("")}</tbody></table></div>
+    <p class="note">These grades now shape the plan for your next exams: subjects you've already secured get less time, and subjects below your target get more.</p>
+    <div class="row"><button class="btn ghost sm" data-res-edit="${ex.k}">Update results</button><button class="btn ghost sm" data-res-reopen="${ex.k}">Reopen this exam</button></div></div>`;
+}
+$("planCards").addEventListener("click", e=>{
+  const b = e.target.closest("[data-res-edit],[data-res-save],[data-res-cancel],[data-res-reopen]"); if(!b) return;
+  if(b.dataset.resEdit){ planEdit=b.dataset.resEdit; return renderPlan(); }
+  if(b.dataset.resCancel){ planEdit=null; return renderPlan(); }
+  if(b.dataset.resReopen){ const k=b.dataset.resReopen; S.done=S.done||{}; delete S.done[k]; save(); renderPlan(); renderAll(); return toast("Exam reopened"); }
+  if(b.dataset.resSave){ const k=b.dataset.resSave, out={};
+    document.querySelectorAll("#planCards [data-rs-name]").forEach(inp=>{ const s=inp.value.trim().replace(/\s+/g," "), g=(document.querySelector(`#planCards [data-rs-grade="${inp.dataset.rsName}"]`)||{}).value; if(s && g) out[s.slice(0,40)]=g; });
+    if(!Object.keys(out).length) return toast("Enter at least one subject and grade");
+    S.results=S.results||{}; S.results[k]=out; S.done=S.done||{}; S.done[k]=S.done[k]||ymd(new Date());
+    if(S.pref && S.pref.exam===k) S.pref.exam = GOAL_EXAMS.find(x=>!isDone(x.k))?.k || S.pref.exam;
+    planEdit=null; save(); renderPlan(); renderAll(); toast("Results saved. Your plan now focuses on the next exams."); }
+});
 $("planCards").addEventListener("change", e=>{
   const el=e.target;
   if(el.dataset.pd){ const [ex,sub]=el.dataset.pd.split("|"); S.paperDates=S.paperDates||{}; S.paperDates[ex]=S.paperDates[ex]||{}; if(el.value) S.paperDates[ex][sub]=el.value; else delete S.paperDates[ex][sub]; save(); renderPlan(); toast(`${sub} paper date saved`); return; }
@@ -3602,7 +3647,8 @@ $("planCards").addEventListener("change", e=>{
 });
 $("planAsk").addEventListener("click", ()=>sendChat(`Using my targets, exam dates and current readiness, make me a week-by-week study plan up to my next exam, then a lighter plan for the exams after it. For each week, list which subjects and topics to focus on, how many timed past papers to sit, and one exam-technique habit to build. Keep it realistic for a student with school, about 2–3 hours on weekdays and 4–5 hours on weekend days.`));
 function readinessSummary(){
-  return GOAL_EXAMS.map(ex=>{ const R=examReadiness(ex);
+  return GOAL_EXAMS.map(ex=>{ if(isDone(ex.k)) return `- ${ex.name}: FINISHED. Results: ${Object.entries((S.results||{})[ex.k]||{}).map(([s,g])=>`${s} ${g==="Pending"?"outstanding (not yet released)":g}`).join(", ")||"not entered"}. Do not plan for this exam; use these results to decide what to focus on next.`;
+    const R=examReadiness(ex);
     const subj = R.rows.map(r=>`${r.s}: ${r.enough?`${r.proj}% (${gradeOf(r.proj)})`:"not enough data"} vs target ${ex.kind==="grade"?((S.targets[ex.k]||{})[r.s]||"B3"):r.tp+"/100"}`).join("; ");
     const papers = ex.kind==="grade" ? " Paper dates: "+R.rows.map(r=>`${r.s} ${r.pd?r.pd+(r.sat?" (already sat)":` (${r.days} days)`):"not set"}`).join(", ") : "";
     return `- ${ex.name}${ex.kind==="score"?(ex.date()?` on ${ex.date()} (${R.days} days, all subjects in one sitting)`:" (date not set)"):papers}: ${R.prep===null?"readiness unknown":R.prep+"% ready"}${ex.kind==="score"?`, target ${S.targets.JAMB||250}/400${R.projScore!==null?`, projected ${R.projScore}/400`:""}`:""}. ${subj}`; }).join("\n");
@@ -3825,7 +3871,7 @@ let reportRef = null, myId = null;
 function buildReport(){
   return JSON.parse(JSON.stringify({
     name: S.name || "Student", ts: Date.now(), xp: S.xp||0, level: levelOf(S.xp||0).n, streak: liveStreak(), today: dayDone(),
-    readiness: GOAL_EXAMS.map(ex=>{ const R=examReadiness(ex); return {exam:ex.name, prep:R.prep, days:R.days, next:R.np?(R.np.s||ex.name):null, projScore:R.projScore,
+    readiness: GOAL_EXAMS.map(ex=>{ const R=examReadiness(ex); return {exam:ex.name, done:isDone(ex.k), results:(S.results||{})[ex.k]||null, prep:R.prep, days:R.days, next:R.np?(R.np.s||ex.name):null, projScore:R.projScore,
       subjects:R.rows.map(r=>({s:r.s, proj:r.enough?r.proj:null, target: ex.kind==="grade"?((S.targets[ex.k]||{})[r.s]||"B3"):r.tp, sat:!!r.sat}))}; }),
     sessions: S.sessions.slice(-20)
   }));
@@ -3861,7 +3907,7 @@ function renderToday(){
   $("exams").innerHTML = `
     ${GOAL_EXAMS.map(ex=>{ const R=examReadiness(ex), d=ex.date();
       const sub = R.np&&R.np.s ? `${R.np.s} · ` : "";
-      return `<button class="exam" data-go2="plan"><span class="label">${esc(ex.name)}</span>${R.allSat?`<div class="big">Done</div>`:d?`<div class="big num">${R.days<=0?"Today":R.days===1?"1<small>day</small>":Math.max(R.days,0)+"<small>days</small>"}</div>`:`<div class="big">Now</div>`}<span class="note">${R.allSat?"All papers sat":d?(ex.kind==="grade"?"Next: "+esc(sub)+fmt(d):fmt(d)):"Tap to set paper dates"}</span><span class="pill ${R.prep===null?"none":R.prep>=95?"ok":R.prep>=75?"warn":"bad"}">${R.prep===null?"Readiness: need data":R.prep+"% ready"}</span></button>`;}).join("")}`;
+      return `<button class="exam" data-go2="plan"><span class="label">${esc(ex.name)}</span>${R.allSat||isDone(ex.k)?`<div class="big">Done</div>`:d?`<div class="big num">${R.days<=0?"Today":R.days===1?"1<small>day</small>":Math.max(R.days,0)+"<small>days</small>"}</div>`:`<div class="big">Now</div>`}<span class="note">${R.allSat?"All papers sat":d?(ex.kind==="grade"?"Next: "+esc(sub)+fmt(d):fmt(d)):"Tap to set paper dates"}</span><span class="pill ${R.prep===null?"none":R.prep>=95?"ok":R.prep>=75?"warn":"bad"}">${R.prep===null?"Readiness: need data":R.prep+"% ready"}</span></button>`;}).join("")}`;
 
   renderPlanCard();
 
@@ -4720,7 +4766,7 @@ function renderParentDash(kids){
     return `<div class="card stack"><div class="spread"><h2>${esc(k.name)}</h2><span class="note">${k.ts?`Last active ${new Date(k.ts).toLocaleString("en-GB",{weekday:"short",day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"})}`:"No activity yet"}</span></div>
       ${k.readiness?`<div class="row"><span class="pill none num">Level ${k.level||1} · ${k.xp||0} XP</span><span class="pill none num">${k.streak||0}-day streak</span><span class="pill none num">${k.today||0} questions today</span><span class="pill none num">${k.ai7} AI requests this week</span><span class="pill ${flagged?"bad":"ok"}">${flagged?`${flagged} flagged test${flagged>1?"s":""}`:"All tests clean"}</span></div>
       <div class="tbl"><table><thead><tr><th class="label">Exam</th><th class="label">Ready</th><th class="label">Subjects (projected vs target)</th></tr></thead><tbody>
-      ${(k.readiness||[]).map(r=>`<tr><td><b>${esc(r.exam)}</b>${r.days!==null&&r.days!==undefined?`<br><span class="note num">${r.next?esc(r.next)+" · ":""}${r.days<=0?"today":r.days+" days"}</span>`:""}</td><td class="num">${r.prep===null?"—":r.prep+"%"}${r.projScore?`<br><span class="note">${r.projScore}/400</span>`:""}</td><td class="note">${(r.subjects||[]).map(s=>`${esc(s.s)}: ${s.sat?"sat":s.proj===null?"—":s.proj+"%"} / ${esc(String(s.target))}`).join(" · ")}</td></tr>`).join("")}
+      ${(k.readiness||[]).map(r=> r.done ? `<tr><td><b>${esc(r.exam)}</b><br><span class="note">Finished</span></td><td class="num">—</td><td class="note">${Object.entries(r.results||{}).map(([s,g])=>`${esc(s)}: <b>${esc(g==="Pending"?"outstanding":g)}</b>`).join(" · ")||"Results not entered"}</td></tr>` : `<tr><td><b>${esc(r.exam)}</b>${r.days!==null&&r.days!==undefined?`<br><span class="note num">${r.next?esc(r.next)+" · ":""}${r.days<=0?"today":r.days+" days"}</span>`:""}</td><td class="num">${r.prep===null?"—":r.prep+"%"}${r.projScore?`<br><span class="note">${r.projScore}/400</span>`:""}</td><td class="note">${(r.subjects||[]).map(s=>`${esc(s.s)}: ${s.sat?"sat":s.proj===null?"—":s.proj+"%"} / ${esc(String(s.target))}`).join(" · ")}</td></tr>`).join("")}
       </tbody></table></div>
       <h3>Recent tests</h3>
       <div class="tbl"><table><thead><tr><th class="label">When</th><th class="label">Test</th><th class="label">Score</th><th class="label">Integrity</th></tr></thead><tbody>
